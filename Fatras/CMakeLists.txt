@@ -11,6 +11,7 @@ acts_add_library(
     src/Kernel/SimulationError.cpp
     src/Physics/BetheHeitler.cpp
     src/Physics/StandardInteractions.cpp
+    src/Physics/NuclearInteraction/NuclearInteraction.cpp
     src/Utilities/LandauDistribution.cpp
     ACTS_INCLUDE_FOLDER include/ActsFatras
 )

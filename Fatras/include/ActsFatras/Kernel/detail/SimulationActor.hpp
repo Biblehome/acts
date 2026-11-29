@@ -318,7 +318,8 @@ struct SimulationActor {
       const std::size_t process =
           (fracX0 < fracL0) ? result.x0Process : result.l0Process;
       // simulate the selected point-like process
-      if (interactions.runPointLike(*generator, process, result.particle,
+      if (interactions.runPointLike(*generator, slab, process,
+                                    result.particle,
                                     result.generatedParticles)) {
         result.isAlive = false;
         return;

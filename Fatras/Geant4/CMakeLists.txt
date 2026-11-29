@@ -4,6 +4,8 @@ acts_add_library(
     src/Geant4Decay.cpp
     src/PDGtoG4Converter.cpp
     src/DummyDetectorConstruction.cpp
+    src/G4HadronicInteraction.cpp
+    src/StandardInteractionsWithG4Hadronic.cpp
     ACTS_INCLUDE_FOLDER include/ActsFatras
 )
 target_compile_definitions(ActsFatrasGeant4 PUBLIC ${Geant4_DEFINITIONS})
@@ -19,3 +21,12 @@ target_include_directories(
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(ActsFatrasGeant4 PUBLIC Acts::Fatras ${Geant4_LIBRARIES})
+
+acts_compile_headers(FatrasGeant4 GLOB include/**/*.hpp)
+
+install(
+    TARGETS ActsFatrasGeant4
+    EXPORT ActsFatrasTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)

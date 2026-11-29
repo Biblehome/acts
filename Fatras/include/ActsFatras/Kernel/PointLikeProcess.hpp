@@ -12,7 +12,9 @@
 #include "ActsFatras/EventData/Particle.hpp"
 #include "ActsFatras/Kernel/InteractionList.hpp"
 
+#include <algorithm>
 #include <limits>
+#include <vector>
 
 namespace ActsFatras {
 
@@ -38,8 +40,14 @@ namespace ActsFatras {
 ///     bool
 ///     run(
 ///         generator_t& rng,
+///         const Acts::MaterialSlab& slab,
 ///         Particle& particle,
 ///         std::vector<Particle>& generatedParticles) const
+///
+/// The slab-aware form is optional. Models that need the material at the
+/// interaction point, e.g. a Geant4-backed hadronic interaction that must know
+/// the target nucleus, implement it; models that do not, such as photon
+/// conversion, keep the three-argument form and are called without the slab.
 ///
 /// The return type of generatePathLimits() can be any `Container` with
 /// `Particle` elements.
@@ -77,23 +85,43 @@ struct PointLikeProcess {
 
   /// Run the process
   /// @param rng Random number generator
+  /// @param slab Material slab at the interaction point
   /// @param particle Input particle
   /// @param generatedParticles Output vector of generated particles
   /// @return True if process was applied
   template <class generator_t>
-  bool run(generator_t& rng, Particle& particle,
+  bool run(generator_t& rng, const Acts::MaterialSlab& slab, Particle& particle,
            std::vector<Particle>& generatedParticles) const {
     if (!selectInputParticle(particle)) {
       return false;
     }
 
     std::vector<Particle> children;
-    physics.run(rng, particle, children);
+    if constexpr (detail::SlabAwarePhysics<physics_t, generator_t>) {
+      physics.run(rng, slab, particle, children);
+    } else {
+      physics.run(rng, particle, children);
+    }
 
     std::copy_if(std::begin(children), std::end(children),
                  std::back_inserter(generatedParticles), selectChildParticle);
 
     return !selectOutputParticle(particle);
+  }
+
+  /// Run the process without material information.
+  ///
+  /// Call sites that have no slab at hand use this overload; it forwards a
+  /// vacuum slab, so a slab-aware model sees a valid but empty material.
+  ///
+  /// @param rng Random number generator
+  /// @param particle Input particle
+  /// @param generatedParticles Output vector of generated particles
+  /// @return True if process was applied
+  template <class generator_t>
+  bool run(generator_t& rng, Particle& particle,
+           std::vector<Particle>& generatedParticles) const {
+    return run(rng, Acts::MaterialSlab{}, particle, generatedParticles);
   }
 };
 

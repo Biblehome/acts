@@ -19,6 +19,8 @@ acts_add_library(
     src/RootTrackSummaryReader.cpp
     src/RootTrackSummaryWriter.cpp
     src/RootBFieldWriter.cpp
+    src/RootNuclearInteractionParametersWriter.cpp
+    src/detail/NuclearInteractionParametrisation.cpp
     src/RootAthenaNTupleReader.cpp
     src/RootVertexReader.cpp
     src/RootVertexWriter.cpp

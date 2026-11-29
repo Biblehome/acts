@@ -86,6 +86,28 @@ concept PointLikeProcessConcept = requires(
   { p.generatePathLimits(rng, prt) } -> std::same_as<std::pair<double, double>>;
 };
 
+/// Check whether a physics model implements the slab-aware run overload.
+///
+/// A model that needs the material at the interaction point, e.g. a
+/// Geant4-backed hadronic interaction that must know the target nucleus,
+/// implements `run(rng, slab, particle, generated)`; models that do not, such
+/// as photon conversion, keep the three-argument form.
+template <typename physics_t, typename generator_t>
+concept SlabAwarePhysics =
+    requires(physics_t& p, generator_t& rng, const Acts::MaterialSlab& slab,
+             Particle& prt, std::vector<Particle>& gen) {
+      { p.run(rng, slab, prt, gen) } -> std::same_as<bool>;
+    };
+
+/// Check whether a point-like process implements the slab-aware run overload.
+template <typename process_t, typename generator_t>
+concept SlabAwareProcess =
+    requires(const process_t& p, generator_t& rng,
+             const Acts::MaterialSlab& slab, Particle& prt,
+             std::vector<Particle>& gen) {
+      { p.run(rng, slab, prt, gen) } -> std::same_as<bool>;
+    };
+
 template <typename process_t>
 concept ContinuousProcessConcept = !PointLikeProcessConcept<process_t>;
 
@@ -247,6 +269,7 @@ class InteractionList {
   ///
   /// @tparam generator_t must be a RandomNumberEngine
   /// @param[in]     rng          is the random number generator
+  /// @param[in]     slab         is the material slab at the interaction point
   /// @param[in]     processIndex is the index of the process to be executed
   /// @param[in,out] particle     is the particle being updated
   /// @param[out]    generated    is the container of generated particles
@@ -256,11 +279,23 @@ class InteractionList {
   /// `armPointLike(...)` call, but this is not enforced. How to select the
   /// correct process requires more information that is not available here.
   template <typename generator_t>
+  bool runPointLike(generator_t& rng, const Acts::MaterialSlab& slab,
+                    std::size_t processIndex, Particle& particle,
+                    std::vector<Particle>& generated) const {
+    return runPointLikeImpl(rng, slab, processIndex, particle, generated,
+                            PointLikeIndices());
+  }
+
+  /// Simulate a point-like interaction without material information.
+  ///
+  /// Forwards a vacuum slab to the slab-aware overload; see
+  /// `PointLikeProcess::run` for the same fallback.
+  template <typename generator_t>
   bool runPointLike(generator_t& rng, std::size_t processIndex,
                     Particle& particle,
                     std::vector<Particle>& generated) const {
-    return runPointLikeImpl(rng, processIndex, particle, generated,
-                            PointLikeIndices());
+    return runPointLike(rng, Acts::MaterialSlab{}, processIndex, particle,
+                        generated);
   }
 
  private:
@@ -326,8 +361,9 @@ class InteractionList {
   // all processes with a compile-time recursive function until we reach the
   // requested one.
   template <typename generator_t, std::size_t kI0, std::size_t... kIs>
-  bool runPointLikeImpl(generator_t& rng, std::size_t processIndex,
-                        Particle& particle, std::vector<Particle>& generated,
+  bool runPointLikeImpl(generator_t& rng, const Acts::MaterialSlab& slab,
+                        std::size_t processIndex, Particle& particle,
+                        std::vector<Particle>& generated,
                         std::index_sequence<kI0, kIs...> /*indices*/) const {
     if (kI0 == processIndex) {
       if (m_mask[kI0]) {
@@ -335,14 +371,22 @@ class InteractionList {
         // particle continues to be alive; not a break condition.
         return false;
       }
-      return std::get<kI0>(m_processes).run(rng, particle, generated);
+      const auto& process = std::get<kI0>(m_processes);
+      if constexpr (detail::SlabAwareProcess<decltype(process),
+                                             generator_t>) {
+        return process.run(rng, slab, particle, generated);
+      } else {
+        return process.run(rng, particle, generated);
+      }
     }
     // continue the iteration with the remaining processes
-    return runPointLikeImpl(rng, processIndex, particle, generated,
+    return runPointLikeImpl(rng, slab, processIndex, particle, generated,
                             std::index_sequence<kIs...>());
   }
   template <typename generator_t>
-  bool runPointLikeImpl(generator_t& /*rng*/, std::size_t /*processIndex*/,
+  bool runPointLikeImpl(generator_t& /*rng*/,
+                        const Acts::MaterialSlab& /*slab*/,
+                        std::size_t /*processIndex*/,
                         Particle& /*particle*/,
                         std::vector<Particle>& /*generated*/,
                         std::index_sequence<> /*indices*/) const {
