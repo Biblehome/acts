@@ -4,7 +4,7 @@ acts_add_library(
     src/Geant4Decay.cpp
     src/PDGtoG4Converter.cpp
     src/DummyDetectorConstruction.cpp
-    src/G4HadronicInteraction.cpp
+    src/G4FastSimHadronicInteraction.cpp
     src/StandardInteractionsWithG4Hadronic.cpp
     ACTS_INCLUDE_FOLDER include/ActsFatras
 )
