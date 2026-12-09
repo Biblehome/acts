@@ -18,12 +18,11 @@ namespace ActsFatras {
 /// Charged interactions with the Geant4 hadronic final state.
 ///
 /// The electro-magnetic content is the standard charged list, unchanged, with a
-/// point-like hadronic process appended. That process is the Geant4 fast
-/// simulation model, so the final state is produced through a
-/// G4VFastSimulationModel while the list type stays the one the simulator tool
-/// already holds. The type differs from StandardChargedElectroMagneticInteractions,
-/// so a simulator built on it cannot be exchanged with one built on the standard
-/// list at run time.
+/// point-like hadronic process appended. That process asks Geant4 for the nuclear
+/// final state at the interaction point Fatras has already chosen, so the
+/// propagation and the track representation stay with Fatras. The type differs
+/// from StandardChargedElectroMagneticInteractions, so a simulator built on it
+/// cannot be exchanged with one built on the standard list at run time.
 using StandardChargedInteractionsWithG4Hadronic =
     InteractionList<detail::StandardScattering, detail::StandardBetheBloch,
                     detail::StandardBetheHeitler,

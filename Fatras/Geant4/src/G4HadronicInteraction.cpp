@@ -30,17 +30,14 @@
 #include "G4PhysListFactory.hh"
 #include "G4RunManager.hh"
 #include "G4RunManagerKernel.hh"
-#include "G4TheoFSGenerator.hh"
 #include "G4ThreeVector.hh"
 #include "G4VModularPhysicsList.hh"
 
 #include <atomic>
 #include <cmath>
-#include <csignal>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <execinfo.h>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -60,16 +57,6 @@ constexpr double kMaxCascadeEnergy = 20. * 1000.;
 std::mutex& g4Mutex() {
   static std::mutex m;
   return m;
-}
-
-/// Dump a backtrace on a fatal signal. Installed only when ACTS_G4HAD_DEBUG is
-/// set, because the transform log records the signal but never a stack.
-void g4HadSignalHandler(int sig) {
-  void* frames[64];
-  const int n = ::backtrace(frames, 64);
-  ::backtrace_symbols_fd(frames, n, 2);
-  std::signal(sig, SIG_DFL);
-  ::raise(sig);
 }
 
 /// Absolute PDG ids of the hadrons Geant4 models describe here.
@@ -104,7 +91,6 @@ struct Counters {
   std::atomic<unsigned long> rejected{0};
   std::atomic<unsigned long> noDefinition{0};
   std::atomic<unsigned long> noSecondaries{0};
-  std::atomic<unsigned long> noIonManager{0};
   std::atomic<unsigned long> interactions{0};
   std::atomic<unsigned long> secondaries{0};
   std::atomic<unsigned long> disabledSkips{0};
@@ -185,9 +171,6 @@ void countRun(int outcome) {
     case 4:
       ++counters().interactions;
       break;
-    case 5:
-      ++counters().noIonManager;
-      break;
     default:
       break;
   }
@@ -195,12 +178,15 @@ void countRun(int outcome) {
 
 }  // namespace detail
 
-struct G4HadronicInteraction::Impl {
+namespace detail {
+
+/// Per-thread Geant4 pipeline: the converter, the cascade and the one-time
+/// initialisation. Geant4 objects are not shareable across threads, and the
+/// model itself is copy-constructed per propagation, so the state lives here
+/// instead of in the model.
+struct G4HadronicPipeline {
   std::unique_ptr<PDGtoG4Converter> converter;
   std::unique_ptr<G4CascadeInterface> cascade;
-  /// Set during initialise(), where the particle table is known to be stable.
-  /// Probing it per event raced with the cascade inserting ions.
-  bool ionReady = false;
   bool initialised = false;
 
   void initialise() {
@@ -255,17 +241,17 @@ struct G4HadronicInteraction::Impl {
              << (ion != nullptr && ion->GetProcessManager() != nullptr)
              << G4endl;
     });
-    ionReady = true;
 
     initialised = true;
   }
 };
 
+}  // namespace detail
+
 G4HadronicInteraction::G4HadronicInteraction()
     : G4HadronicInteraction(Config{}) {}
 
-G4HadronicInteraction::G4HadronicInteraction(Config config)
-    : m_cfg(config), m_impl(std::make_shared<Impl>()) {}
+G4HadronicInteraction::G4HadronicInteraction(Config config) : m_cfg(config) {}
 
 G4HadronicInteraction::~G4HadronicInteraction() = default;
 
@@ -312,37 +298,21 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
     return false;
   }
 
-  static std::once_flag handlerOnce;
-  std::call_once(handlerOnce, []() {
-    if (std::getenv("ACTS_G4HAD_DEBUG") != nullptr) {
-      std::signal(SIGSEGV, g4HadSignalHandler);
-      std::signal(SIGABRT, g4HadSignalHandler);
-    }
-  });
   // Serialise the whole Geant4 section across worker threads.
   const std::lock_guard<std::mutex> g4Lock(g4Mutex());
 
   // Each worker thread keeps its own model chain.
-  thread_local std::shared_ptr<Impl> threadImpl;
+  thread_local std::shared_ptr<detail::G4HadronicPipeline> threadImpl;
   if (threadImpl == nullptr) {
-    threadImpl = std::make_shared<Impl>();
+    threadImpl = std::make_shared<detail::G4HadronicPipeline>();
   }
-  Impl* impl = threadImpl.get();
+  detail::G4HadronicPipeline* impl = threadImpl.get();
   impl->initialise();
 
   G4ParticleDefinition* definition =
       impl->converter->getParticleDefinition(particle.pdg());
   if (definition == nullptr) {
     detail::countRun(2);
-    return false;
-  }
-
-  // The Bertini evaporation stage creates ion definitions at run time and
-  // dereferences the generic ion process manager. Readiness is established once
-  // in initialise() and cached, because probing the particle table per event
-  // raced with the cascade inserting ions.
-  if (!impl->ionReady) {
-    detail::countRun(5);
     return false;
   }
 
@@ -380,15 +350,13 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
     return false;
   }
 
-  // Energy and momentum of the final state against the projectile, so a job
-  // states whether the conversion conserves them instead of an argument about
-  // what copyOutputToHadronicResult is supposed to do.
-  // Total energy ledger. Kinetic energy alone cannot balance a spallation on a
-  // heavy nucleus: the products weigh less than the target and the mass defect
-  // appears as kinetic energy, while a comparison against the projectile alone
-  // drops the target entirely and read a ratio of 12. Include the target mass.
-  // G4Nucleus carries no mass accessor in 10.6.3; the nuclear mass comes from
-  // the table with the same (A, Z) the nucleus was built from, in MeV.
+  // Total energy ledger, so a job states whether the conversion conserves energy
+  // instead of an argument about what copyOutputToHadronicResult does. The target
+  // nucleus mass belongs on the incoming side: the fragments and the residual
+  // nucleus carry it out, and kinetic energy alone cannot balance a spallation,
+  // where the mass defect comes out as kinetic energy. G4Nucleus has no mass
+  // accessor in this release, so the mass comes from the table with the same
+  // (A, Z) the nucleus was built from, in MeV.
   const double targetMass =
       G4NucleiProperties::GetNuclearMass(massNumber, atomicNumber);
   const double totalEnergyIn =
