@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "ActsFatras/Geant4/G4FastSimHadronicInteraction.hpp"
+#include "ActsFatras/Geant4/G4HadronicInteraction.hpp"
 #include "ActsFatras/Kernel/InteractionList.hpp"
 #include "ActsFatras/Kernel/PointLikeProcess.hpp"
 #include "ActsFatras/Physics/StandardInteractions.hpp"
@@ -27,7 +27,7 @@ namespace ActsFatras {
 using StandardChargedInteractionsWithG4Hadronic =
     InteractionList<detail::StandardScattering, detail::StandardBetheBloch,
                     detail::StandardBetheHeitler,
-                    PointLikeProcess<G4FastSimHadronicInteraction,
+                    PointLikeProcess<G4HadronicInteraction,
                                      ChargedSelector, detail::SelectPMin,
                                      detail::SelectPMin>>;
 
