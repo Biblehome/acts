@@ -301,12 +301,14 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
   // Serialise the whole Geant4 section across worker threads.
   const std::lock_guard<std::mutex> g4Lock(g4Mutex());
 
-  // Each worker thread keeps its own model chain.
-  thread_local std::shared_ptr<detail::G4HadronicPipeline> threadImpl;
-  if (threadImpl == nullptr) {
-    threadImpl = std::make_shared<detail::G4HadronicPipeline>();
-  }
-  detail::G4HadronicPipeline* impl = threadImpl.get();
+  // One model chain for the process. Every Geant4 call in this file runs under
+  // g4Mutex, so a per-thread chain buys no parallelism and only duplicates
+  // Geant4 state, and its destruction from a worker thread walked registries
+  // the host kernel owns. That is what made the multithreaded job die at
+  // teardown. Heap allocated and never deleted on purpose: Geant4 outlives
+  // anything this translation unit controls, and the process exits right after.
+  static detail::G4HadronicPipeline* const pipeline = new detail::G4HadronicPipeline();
+  detail::G4HadronicPipeline* impl = pipeline;
   impl->initialise();
 
   G4ParticleDefinition* definition =
