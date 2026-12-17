@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace ActsFatras::detail {
 
@@ -317,6 +319,18 @@ struct SimulationActor {
       // select which process to simulate
       const std::size_t process =
           (fracX0 < fracL0) ? result.x0Process : result.l0Process;
+      if (std::getenv("ACTS_FATRAS_PATH_TRACE") != nullptr) {
+        std::fprintf(
+            stderr,
+            "[PATHTRACE] pdg=%d p=%.6g x0=%.6g l0=%.6g x0Limit=%.6g "
+            "l0Limit=%.6g fracX0=%.6g fracL0=%.6g frac=%.6g proc=%zu "
+            "pos=(%.2f,%.2f,%.2f)\n",
+            static_cast<int>(result.particle.pdg()),
+            result.particle.absoluteMomentum(), result.particle.pathInX0(),
+            result.particle.pathInL0(), result.x0Limit, result.l0Limit, fracX0,
+            fracL0, frac, process, result.particle.position().x(),
+            result.particle.position().y(), result.particle.position().z());
+      }
       // simulate the selected point-like process
       if (interactions.runPointLike(*generator, slab, process,
                                     result.particle,
