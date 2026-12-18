@@ -33,14 +33,18 @@
 #include "G4ThreeVector.hh"
 #include "G4VModularPhysicsList.hh"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -246,6 +250,62 @@ struct G4HadronicPipeline {
   }
 };
 
+/// Per-cascade dataset dump for the hadronic generative surrogate. Enabled with
+/// ACTS_FATRAS_G4_DUMP=<directory>; one text row per successful cascade, all
+/// energies and momenta in MeV. The header row names the columns; a child is
+/// five tokens, pdg px py pz E.
+struct CascadeDumpSink {
+  std::ofstream out;
+  bool enabled = false;
+  std::size_t rows = 0;
+
+  CascadeDumpSink() {
+    const char* dir = std::getenv("ACTS_FATRAS_G4_DUMP");
+    if (dir == nullptr || dir[0] == '\0') {
+      return;
+    }
+    const std::string path = std::string(dir) + "/cascades_" +
+                             std::to_string(static_cast<long>(::getpid())) +
+                             ".txt";
+    out.open(path);
+    if (!out) {
+      std::fprintf(stderr, "[ActsFatrasG4] cannot open %s for the cascade dump\n",
+                   path.c_str());
+      return;
+    }
+    out << "# pdg_in p_in A Z n e_in e_out px_in py_in pz_in px_out py_out pz_out"
+           " | per child pdg px py pz E\n";
+    enabled = true;
+  }
+};
+
+CascadeDumpSink& cascadeDump() {
+  static CascadeDumpSink* const sink = new CascadeDumpSink();
+  return *sink;
+}
+
+void dumpCascade(int pdgIn, double pIn, int A, int Z, double eIn, double eOut,
+                 double pxIn, double pyIn, double pzIn, double pxOut,
+                 double pyOut, double pzOut,
+                 const std::vector<std::array<double, 5>>& kids) {
+  CascadeDumpSink& sink = cascadeDump();
+  if (!sink.enabled) {
+    return;
+  }
+  std::ofstream& o = sink.out;
+  o << pdgIn << ' ' << pIn << ' ' << A << ' ' << Z << ' ' << kids.size() << ' '
+    << eIn << ' ' << eOut << ' ' << pxIn << ' ' << pyIn << ' ' << pzIn << ' '
+    << pxOut << ' ' << pyOut << ' ' << pzOut;
+  for (const auto& k : kids) {
+    o << ' ' << static_cast<long>(k[0]) << ' ' << k[1] << ' ' << k[2] << ' '
+      << k[3] << ' ' << k[4];
+  }
+  o << '\n';
+  if ((++sink.rows % 4096) == 0) {
+    o.flush();
+  }
+}
+
 }  // namespace detail
 
 G4HadronicInteraction::G4HadronicInteraction()
@@ -371,6 +431,8 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
   double pOutY = 0.;
   double pOutZ = 0.;
 
+  const bool dumpOn = detail::cascadeDump().enabled;
+  std::vector<std::array<double, 5>> dumpKids;
   const Acts::Vector4 position = particle.fourPosition();
   for (std::size_t i = 0; i < nSecondaries; ++i) {
     const G4HadSecondary* secondary = finalState->GetSecondary(i);
@@ -407,6 +469,13 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
     child.setCharge(childDefinition->GetPDGCharge());
     child.setProcess(GenerationProcess::eNuclearInteraction);
     generated.push_back(child);
+    if (dumpOn) {
+      dumpKids.push_back(
+          {static_cast<double>(childDefinition->GetPDGEncoding()),
+           childMomentum * childDirection.x(), childMomentum * childDirection.y(),
+           childMomentum * childDirection.z(),
+           std::sqrt(childMomentum * childMomentum + childMass * childMass)});
+    }
   }
 
   {
@@ -455,6 +524,12 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
   // the killed outcome ends the truth line of the primary.
   particle.setAbsoluteMomentum(0.);
   particle.killParticle(SimulationOutcome::KilledInteraction);
+
+  if (dumpOn) {
+    detail::dumpCascade(static_cast<int>(particle.pdg()), momentum, massNumber,
+                        atomicNumber, totalEnergyIn, totalEnergyOut, pInX, pInY,
+                        pInZ, pOutX, pOutY, pOutZ, dumpKids);
+  }
 
   // Geant4 reuses a single final state per model and expects the caller to
   // reset it, otherwise the secondaries accumulate across interactions.
