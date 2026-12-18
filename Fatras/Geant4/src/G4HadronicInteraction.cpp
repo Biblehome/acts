@@ -465,7 +465,13 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
     Particle child(particle.particleId().makeDescendant(i),
                    static_cast<Acts::PdgParticle>(
                        childDefinition->GetPDGEncoding()));
-    const G4ThreeVector& childDirection = childParticle->GetMomentumDirection();
+    // The Bertini cascade works in the frame where the projectile is along +z
+    // and returns the secondaries in that frame; rotate them to the lab
+    // direction of the projectile. Without this the summed secondary momentum
+    // is |p_in| along +z whatever the projectile direction, which is what the
+    // dump of 226 cascades showed (cos(p_in, p_out) median 0.77).
+    G4ThreeVector childDirection = childParticle->GetMomentumDirection();
+    childDirection.rotateUz(g4Direction);
     const double childMomentum = childParticle->GetTotalMomentum();
     const double childMass = childDefinition->GetPDGMass();
     totalEnergyOut +=
