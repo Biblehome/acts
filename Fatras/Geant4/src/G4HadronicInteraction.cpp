@@ -450,6 +450,12 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
     }
   }
 
+  // The cascade final state carries the whole interaction, so the incoming
+  // hadron is absorbed. Zero momentum makes the output selector reject it and
+  // the killed outcome ends the truth line of the primary.
+  particle.setAbsoluteMomentum(0.);
+  particle.killParticle(SimulationOutcome::KilledInteraction);
+
   // Geant4 reuses a single final state per model and expects the caller to
   // reset it, otherwise the secondaries accumulate across interactions.
   finalState->Clear();

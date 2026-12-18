@@ -22,6 +22,7 @@ makeStandardChargedInteractionsWithG4Hadronic(double minimumAbsMomentum) {
   using G4Process =
       PointLikeProcess<G4HadronicInteraction, ChargedSelector,
                        detail::SelectPMin, detail::SelectPMin>;
+  pl.get<G4Process>().selectOutputParticle.valMin = minimumAbsMomentum;
   pl.get<G4Process>().selectChildParticle.valMin = minimumAbsMomentum;
   return pl;
 }

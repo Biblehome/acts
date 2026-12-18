@@ -259,7 +259,7 @@ struct SimulationActor {
       partialSlab.scaleThickness(fraction);
       // material after passing this slab
       const auto x0 = result.particle.pathInX0() + partialSlab.thicknessInX0();
-      const auto l0 = result.particle.pathInX0() + partialSlab.thicknessInL0();
+      const auto l0 = result.particle.pathInL0() + partialSlab.thicknessInL0();
       bool retval = false;
       if (interactions.runContinuous(*(this->generator), partialSlab,
                                      result.particle,

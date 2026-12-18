@@ -70,7 +70,7 @@ class G4HadronicInteraction {
   /// @tparam generator_t Random number generator type
   /// @param generator The random number generator
   /// @param particle The ingoing particle
-  /// @return Infinite X0 limit and the sampled L0 limit
+  /// @return Infinite X0 limit and the accumulated L0 limit
   template <typename generator_t>
   std::pair<double, double> generatePathLimits(generator_t& generator,
                                                const Particle& particle) const {
@@ -82,7 +82,7 @@ class G4HadronicInteraction {
     }
     std::uniform_real_distribution<double> uniform{0., 1.};
     const double sample = std::max(uniform(generator), 1e-12);
-    return {inf, -std::log(sample)};
+    return {inf, particle.pathInL0() - std::log(sample)};
   }
 
   /// Generate a hadronic interaction.
