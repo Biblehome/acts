@@ -281,6 +281,19 @@ struct CascadeDumpSink {
 
 CascadeDumpSink& cascadeDump() {
   static CascadeDumpSink* const sink = new CascadeDumpSink();
+  // The sink is heap allocated and never destroyed, so the ofstream buffer has
+  // to be flushed by an exit handler; otherwise the last rows of a process are
+  // lost and the final line is left truncated.
+  static const bool registered = []() {
+    std::atexit([]() {
+      CascadeDumpSink& s = cascadeDump();
+      if (s.enabled) {
+        s.out.flush();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   return *sink;
 }
 
