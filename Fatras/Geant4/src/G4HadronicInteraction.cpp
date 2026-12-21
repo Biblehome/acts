@@ -33,6 +33,7 @@
 #include "G4ThreeVector.hh"
 #include "G4VModularPhysicsList.hh"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -40,9 +41,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -108,6 +111,8 @@ struct Counters {
   double momentumResidual{0.};  // MeV, max |sum p_out - p_in| over cascades
   unsigned long energyViolations{0};  // cascades off by more than five percent
   unsigned long diagnosed{0};         // cascades printed in full, capped
+  std::atomic<unsigned long> evenetCascades{0};   // final states from the pool
+  std::atomic<unsigned long> evenetFallbacks{0};  // cells without a pool row
 };
 
 Counters& counters() {
@@ -129,6 +134,8 @@ Counters& counters() {
           s.energyIn / 1000., s.energyOut / 1000.,
           s.energyIn > 0. ? s.energyOut / s.energyIn : 0., s.worstDeviation,
           s.energyViolations, s.momentumResidual);
+      std::printf("[ActsFatrasG4] eveNet cascades=%lu fallback=%lu\n",
+                  s.evenetCascades.load(), s.evenetFallbacks.load());
       std::fflush(stdout);
     });
     return true;
@@ -319,6 +326,260 @@ void dumpCascade(int pdgIn, double pIn, int A, int Z, double eIn, double eOut,
   }
 }
 
+/// One EveNet cascade as drawn for a condition cell: seven tokens per child,
+/// energy, pt, eta, phi, pdg category, charge and remnant flag.
+struct EvenetCascade {
+  std::vector<std::array<double, 7>> tokens;
+};
+
+/// Pool of EveNet cascades keyed by projectile, target mass number, target
+/// charge and the log10 kinetic energy bin. Loaded once from the file named by
+/// ACTS_FATRAS_EVENET_TABLE; a cell without a row falls back to Geant4.
+struct EvenetPool {
+  bool enabled{false};
+  double binWidth{0.5};
+  std::map<std::array<int, 4>, std::vector<EvenetCascade>> cells;
+  std::atomic<unsigned long> served{0};
+};
+
+EvenetPool& evenetPool() {
+  static EvenetPool* const pool = []() {
+    auto* loaded = new EvenetPool();
+    const char* path = std::getenv("ACTS_FATRAS_EVENET_TABLE");
+    if (path == nullptr || path[0] == '\0') {
+      return loaded;
+    }
+    std::ifstream in(path);
+    if (!in) {
+      std::fprintf(stderr, "[ActsFatrasG4] cannot open the EveNet pool %s\n", path);
+      return loaded;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty()) {
+        continue;
+      }
+      if (line[0] == '#') {
+        std::istringstream header(line.substr(1));
+        std::string word;
+        while (header >> word) {
+          if (word == "binwidth") {
+            header >> loaded->binWidth;
+          }
+        }
+        continue;
+      }
+      std::istringstream row(line);
+      int pdgIn = 0;
+      int massNumber = 0;
+      int atomicNumber = 0;
+      int bin = 0;
+      int n = 0;
+      if (!(row >> pdgIn >> massNumber >> atomicNumber >> bin >> n) || n <= 0) {
+        continue;
+      }
+      EvenetCascade cascade;
+      cascade.tokens.reserve(static_cast<std::size_t>(n));
+      for (int k = 0; k < n; ++k) {
+        std::array<double, 7> token{};
+        if (!(row >> token[0] >> token[1] >> token[2] >> token[3] >> token[4] >>
+              token[5] >> token[6])) {
+          break;
+        }
+        cascade.tokens.push_back(token);
+      }
+      if (!cascade.tokens.empty()) {
+        loaded->cells[{pdgIn, massNumber, atomicNumber, bin}].push_back(
+            std::move(cascade));
+      }
+    }
+    loaded->enabled = !loaded->cells.empty();
+    return loaded;
+  }();
+  return *pool;
+}
+
+/// Mean nucleon mass in GeV, fallback when a nucleus is outside the Geant4
+/// nuclear mass table.
+constexpr double kMeanNucleonMass = 0.9315;
+
+/// Largest mass number and atomic number the Geant4 nuclear mass table lookup
+/// accepts. The caller falls back to the mean nucleon mass outside this box.
+constexpr int kMaxNuclearMassNumber = 300;
+constexpr int kMaxNuclearCharge = 120;
+
+/// Geant4 nuclear mass in GeV for (A, Z), zero for a nuclide outside the table
+/// or for an impossible (A, Z).
+double g4NuclearMassGeV(int a, int z) {
+  if (a < 1 || a > kMaxNuclearMassNumber || z < 1 || z > kMaxNuclearCharge ||
+      z > a) {
+    return 0.;
+  }
+  return G4NucleiProperties::GetNuclearMass(a, z) / kActsToG4Momentum;
+}
+
+/// Child of one EveNet cascade, momenta in GeV.
+struct EvenetChild {
+  int pdg{0};
+  double mass{0.};
+  double charge{0.};
+  double px{0.};
+  double py{0.};
+  double pz{0.};
+};
+
+/// Decodes one token set into children. A token carries a species category, a
+/// charge and a mass number. Category 1 is an ion with mass number A from
+/// feature 6 and a fallback to 2Z, category 2 with a charge is a kaon, any
+/// other charged token is a pion, and a neutral token is a pion zero.
+std::vector<EvenetChild> decodeEvenetTokens(
+    const std::vector<std::array<double, 7>>& tokens, int massNumber) {
+  std::vector<EvenetChild> kids;
+  kids.reserve(tokens.size());
+  for (const auto& token : tokens) {
+    const double pt = token[1];
+    const double eta = token[2];
+    const double phi = token[3];
+    const int category = static_cast<int>(std::lround(token[4]));
+    const int q = static_cast<int>(std::lround(token[5]));
+    const int aToken = static_cast<int>(std::lround(token[6]));
+    EvenetChild child;
+    if (category == 1) {
+      const int z = std::max(1, q);
+      const int a = aToken > 0 ? aToken : 2 * z;
+      child.pdg = 1000000000 + z * 10000 + a * 10;
+      // Geant4 nuclear mass of the ion in GeV, the mass the Geant4 cascade
+      // path uses (MeV -> GeV). The mean nucleon mass stands in outside the
+      // nuclear mass table.
+      child.mass = g4NuclearMassGeV(a, z);
+      if (!(child.mass > 0.)) {
+        child.mass = a * kMeanNucleonMass;
+      }
+      child.charge = static_cast<double>(z);
+    } else if (category == 2 && q != 0) {
+      child.pdg = q > 0 ? 321 : -321;
+      child.mass = 0.49368;
+      child.charge = q > 0 ? 1. : -1.;
+    } else if (q != 0) {
+      child.pdg = q > 0 ? 211 : -211;
+      child.mass = 0.13957;
+      child.charge = q > 0 ? 1. : -1.;
+    } else {
+      child.pdg = 111;
+      child.mass = 0.13498;
+      child.charge = 0.;
+    }
+    child.px = pt * std::cos(phi);
+    child.py = pt * std::sin(phi);
+    child.pz = pt * std::sinh(eta);
+    if (!std::isfinite(child.px) || !std::isfinite(child.py) ||
+        !std::isfinite(child.pz)) {
+      continue;
+    }
+    kids.push_back(child);
+  }
+  return kids;
+}
+
+/// Builds the Fatras children of one EveNet cascade. The momenta are scaled so
+/// the summed child energy equals the projectile energy plus the target mass,
+/// the ledger the Geant4 path books. Returns the number of children.
+std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
+                               std::vector<Particle>& generated, int massNumber,
+                               int atomicNumber) {
+  std::vector<EvenetChild> kids = decodeEvenetTokens(cascade.tokens, massNumber);
+  if (kids.empty()) {
+    return 0;
+  }
+  const double momentum = particle.absoluteMomentum();
+  const double projectileMass = particle.mass();
+  // Target nucleus mass from the Geant4 nuclear mass table, the value the
+  // Geant4 cascade path books (MeV -> GeV).
+  const double g4TargetMass = g4NuclearMassGeV(massNumber, atomicNumber);
+  const double targetMass =
+      g4TargetMass > 0. ? g4TargetMass : massNumber * kMeanNucleonMass;
+  const double totalIn =
+      std::sqrt(momentum * momentum + projectileMass * projectileMass) + targetMass;
+  const auto energySum = [&kids](double scale) {
+    double sum = 0.;
+    for (const EvenetChild& kid : kids) {
+      const double p2 = kid.px * kid.px + kid.py * kid.py + kid.pz * kid.pz;
+      sum += std::sqrt(scale * scale * p2 + kid.mass * kid.mass);
+    }
+    return sum;
+  };
+  double scale = 0.;
+  if (energySum(0.) < totalIn) {
+    double lo = 0.;
+    double hi = 1.;
+    while (energySum(hi) < totalIn && hi < 1e6) {
+      hi *= 2.;
+    }
+    for (int iteration = 0; iteration < 60; ++iteration) {
+      const double mid = 0.5 * (lo + hi);
+      if (energySum(mid) < totalIn) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    scale = 0.5 * (lo + hi);
+  }
+
+  const Acts::Vector4 position = particle.fourPosition();
+  std::size_t count = 0;
+  double energyOut = 0.;
+  double pOutX = 0.;
+  double pOutY = 0.;
+  double pOutZ = 0.;
+  for (const EvenetChild& kid : kids) {
+    const double px = scale * kid.px;
+    const double py = scale * kid.py;
+    const double pz = scale * kid.pz;
+    const double p = std::sqrt(px * px + py * py + pz * pz);
+    if (!(p > 0.) || !std::isfinite(p)) {
+      continue;
+    }
+    Particle child(particle.particleId().makeDescendant(count),
+                   static_cast<Acts::PdgParticle>(kid.pdg));
+    child.setPosition4(position);
+    child.setDirection(px / p, py / p, pz / p);
+    child.setAbsoluteMomentum(p);
+    child.setMass(kid.mass);
+    child.setCharge(kid.charge);
+    child.setProcess(GenerationProcess::eNuclearInteraction);
+    generated.push_back(child);
+    energyOut += std::sqrt(p * p + kid.mass * kid.mass);
+    pOutX += px;
+    pOutY += py;
+    pOutZ += pz;
+    ++count;
+  }
+  if (count == 0) {
+    return 0;
+  }
+
+  Counters& c = counters();
+  c.energyIn += totalIn;
+  c.energyOut += energyOut;
+  const double deviation =
+      totalIn > 0. ? std::abs(energyOut - totalIn) / totalIn : 0.;
+  if (deviation > c.worstDeviation) {
+    c.worstDeviation = deviation;
+  }
+  if (deviation > 0.05) {
+    ++c.energyViolations;
+  }
+  const double rx = pOutX - momentum * particle.direction().x();
+  const double ry = pOutY - momentum * particle.direction().y();
+  const double rz = pOutZ - momentum * particle.direction().z();
+  const double residual = std::sqrt(rx * rx + ry * ry + rz * rz);
+  if (residual > c.momentumResidual) {
+    c.momentumResidual = residual;
+  }
+  return count;
+}
+
 }  // namespace detail
 
 G4HadronicInteraction::G4HadronicInteraction()
@@ -369,6 +630,33 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
   if (atomicNumber < 1 || massNumber < 1) {
     detail::countRun(1);
     return false;
+  }
+
+  // EveNet surrogate final state where the pool carries the interaction cell.
+  if (detail::evenetPool().enabled) {
+    detail::EvenetPool& pool = detail::evenetPool();
+    const int pdgIn = static_cast<int>(particle.pdg());
+    const double pProjectile = particle.absoluteMomentum();
+    const double mProjectile = particle.mass();
+    const double kineticGeV =
+        std::sqrt(pProjectile * pProjectile + mProjectile * mProjectile) -
+        mProjectile;
+    const int bin = static_cast<int>(
+        std::floor(std::log10(std::max(kineticGeV, 1e-3)) / pool.binWidth));
+    const auto cell = pool.cells.find({pdgIn, massNumber, atomicNumber, bin});
+    if (cell != pool.cells.end() && !cell->second.empty()) {
+      const unsigned long pick = pool.served.fetch_add(1);
+      const detail::EvenetCascade& cascade =
+          cell->second[pick % cell->second.size()];
+      if (detail::serveEvenetCascade(cascade, particle, generated, massNumber, atomicNumber) > 0) {
+        ++counters().evenetCascades;
+        particle.setAbsoluteMomentum(0.);
+        particle.killParticle(SimulationOutcome::KilledInteraction);
+        detail::countRun(4);
+        return true;
+      }
+    }
+    ++counters().evenetFallbacks;
   }
 
   // Serialise the whole Geant4 section across worker threads.
