@@ -428,6 +428,12 @@ struct EvenetChild {
   double pz{0.};
 };
 
+/// Inverse of the log1p preprocessing the pool stores in the energy and pt
+/// columns. The guard keeps a corrupt value finite.
+double tokenToGeV(double value) {
+  return std::expm1(std::max(value, -40.));
+}
+
 /// Decodes one token set into children. A token carries a species category, a
 /// charge and a mass number. Category 1 is an ion with mass number A from
 /// feature 6 and a fallback to 2Z, category 2 with a charge is a kaon, any
@@ -437,7 +443,7 @@ std::vector<EvenetChild> decodeEvenetTokens(
   std::vector<EvenetChild> kids;
   kids.reserve(tokens.size());
   for (const auto& token : tokens) {
-    const double pt = token[1];
+    const double pt = tokenToGeV(token[1]);
     const double eta = token[2];
     const double phi = token[3];
     const int category = static_cast<int>(std::lround(token[4]));
@@ -481,9 +487,82 @@ std::vector<EvenetChild> decodeEvenetTokens(
   return kids;
 }
 
-/// Builds the Fatras children of one EveNet cascade. The momenta are scaled so
-/// the summed child energy equals the projectile energy plus the target mass,
-/// the ledger the Geant4 path books. Returns the number of children.
+/// Baryon number of a decoded child, ions by their mass number.
+int baryonNumber(int pdg) {
+  const int a = std::abs(pdg);
+  if (a >= 1000000000) {
+    return (a / 10) % 1000;
+  }
+  return (a == 2212 || a == 2112) ? 1 : 0;
+}
+
+/// Rotates every child momentum so the summed momentum lies along the
+/// projectile direction. No rotation when the sum is already aligned or
+/// vanishes.
+void alignToProjectile(std::vector<EvenetChild>& kids, double pxIn, double pyIn,
+                       double pzIn) {
+  double sx = 0.;
+  double sy = 0.;
+  double sz = 0.;
+  for (const EvenetChild& kid : kids) {
+    sx += kid.px;
+    sy += kid.py;
+    sz += kid.pz;
+  }
+  const double sn = std::sqrt(sx * sx + sy * sy + sz * sz);
+  const double pn = std::sqrt(pxIn * pxIn + pyIn * pyIn + pzIn * pzIn);
+  if (!(sn > 1e-12) || !(pn > 1e-12)) {
+    return;
+  }
+  const double ux = sx / sn;
+  const double uy = sy / sn;
+  const double uz = sz / sn;
+  const double vx = pxIn / pn;
+  const double vy = pyIn / pn;
+  const double vz = pzIn / pn;
+  const double cosA = std::clamp(ux * vx + uy * vy + uz * vz, -1., 1.);
+  if (cosA > 1. - 1e-12) {
+    return;
+  }
+  double kx = uy * vz - uz * vy;
+  double ky = uz * vx - ux * vz;
+  double kz = ux * vy - uy * vx;
+  double kn = std::sqrt(kx * kx + ky * ky + kz * kz);
+  if (kn < 1e-12) {
+    // Antiparallel, rotate by pi about an axis perpendicular to u.
+    const double ex = std::abs(ux) < 0.9 ? 1. : 0.;
+    const double ey = (ex == 0. && std::abs(uy) < 0.9) ? 1. : 0.;
+    const double ez = (ex == 0. && ey == 0.) ? 1. : 0.;
+    kx = uy * ez - uz * ey;
+    ky = uz * ex - ux * ez;
+    kz = ux * ey - uy * ex;
+    kn = std::sqrt(kx * kx + ky * ky + kz * kz);
+    if (kn < 1e-12) {
+      return;
+    }
+  }
+  kx /= kn;
+  ky /= kn;
+  kz /= kn;
+  const double sinA = std::sqrt(std::max(0., 1. - cosA * cosA));
+  for (EvenetChild& kid : kids) {
+    const double vdotk = kid.px * kx + kid.py * ky + kid.pz * kz;
+    const double cx = ky * kid.pz - kz * kid.py;
+    const double cy = kz * kid.px - kx * kid.pz;
+    const double cz = kx * kid.py - ky * kid.px;
+    kid.px = kid.px * cosA + cx * sinA + kx * vdotk * (1. - cosA);
+    kid.py = kid.py * cosA + cy * sinA + ky * vdotk * (1. - cosA);
+    kid.pz = kid.pz * cosA + cz * sinA + kz * vdotk * (1. - cosA);
+  }
+}
+
+/// Builds the Fatras children of one EveNet cascade with the ledger closed by
+/// construction. The heaviest ion token, or a new residual nucleus when the
+/// cascade carries none, takes the charge, the baryon number and the momentum
+/// the light children leave, and the light momenta are scaled by one factor
+/// so that the summed energy equals the projectile energy plus the target
+/// mass. Returns zero when no on-shell residual can carry the balance, and
+/// the caller then falls back to Geant4.
 std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
                                std::vector<Particle>& generated, int massNumber,
                                int atomicNumber) {
@@ -493,38 +572,111 @@ std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
   }
   const double momentum = particle.absoluteMomentum();
   const double projectileMass = particle.mass();
+  const double pxIn = momentum * particle.direction().x();
+  const double pyIn = momentum * particle.direction().y();
+  const double pzIn = momentum * particle.direction().z();
+  const double eProjectile =
+      std::sqrt(momentum * momentum + projectileMass * projectileMass);
   // Target nucleus mass from the Geant4 nuclear mass table, the value the
   // Geant4 cascade path books (MeV -> GeV).
   const double g4TargetMass = g4NuclearMassGeV(massNumber, atomicNumber);
   const double targetMass =
       g4TargetMass > 0. ? g4TargetMass : massNumber * kMeanNucleonMass;
-  const double totalIn =
-      std::sqrt(momentum * momentum + projectileMass * projectileMass) + targetMass;
-  const auto energySum = [&kids](double scale) {
-    double sum = 0.;
-    for (const EvenetChild& kid : kids) {
-      const double p2 = kid.px * kid.px + kid.py * kid.py + kid.pz * kid.pz;
-      sum += std::sqrt(scale * scale * p2 + kid.mass * kid.mass);
+  const double totalIn = eProjectile + targetMass;
+
+  // Put the whole momentum balance on the projectile axis.
+  alignToProjectile(kids, pxIn, pyIn, pzIn);
+
+  // Residual nucleus candidate, the heaviest ion token when there is one.
+  int heaviest = -1;
+  for (std::size_t i = 0; i < kids.size(); ++i) {
+    if (kids[i].charge > 1.5 &&
+        (heaviest < 0 || kids[i].mass > kids[static_cast<std::size_t>(heaviest)].mass)) {
+      heaviest = static_cast<int>(i);
     }
-    return sum;
-  };
-  double scale = 0.;
-  if (energySum(0.) < totalIn) {
-    double lo = 0.;
-    double hi = 1.;
-    while (energySum(hi) < totalIn && hi < 1e6) {
-      hi *= 2.;
-    }
-    for (int iteration = 0; iteration < 60; ++iteration) {
-      const double mid = 0.5 * (lo + hi);
-      if (energySum(mid) < totalIn) {
-        lo = mid;
-      } else {
-        hi = mid;
-      }
-    }
-    scale = 0.5 * (lo + hi);
   }
+  const int projectileBaryon =
+      baryonNumber(static_cast<int>(particle.pdg()));
+  int residualBaryon = massNumber + projectileBaryon;
+  double residualCharge =
+      static_cast<double>(atomicNumber) + particle.charge();
+  for (std::size_t i = 0; i < kids.size(); ++i) {
+    if (static_cast<int>(i) == heaviest) {
+      continue;
+    }
+    residualBaryon -= baryonNumber(kids[i].pdg);
+    residualCharge -= kids[i].charge;
+  }
+  const int residualA = residualBaryon;
+  const int residualZ = static_cast<int>(std::lround(residualCharge));
+  std::vector<EvenetChild> lights;
+  lights.reserve(kids.size());
+  for (std::size_t i = 0; i < kids.size(); ++i) {
+    if (static_cast<int>(i) != heaviest) {
+      lights.push_back(kids[i]);
+    }
+  }
+  if (lights.empty() || residualA < 1 || residualZ < 1 || residualZ > residualA) {
+    return 0;
+  }
+  const double residualMass = g4NuclearMassGeV(residualA, residualZ);
+  if (!(residualMass > 0.)) {
+    return 0;
+  }
+
+  // Momentum the light children leave for the residual nucleus at scale s.
+  double sx = 0.;
+  double sy = 0.;
+  double sz = 0.;
+  for (const EvenetChild& kid : lights) {
+    sx += kid.px;
+    sy += kid.py;
+    sz += kid.pz;
+  }
+  const auto residualMomentum = [&](double s, double& rx, double& ry, double& rz) {
+    rx = pxIn - s * sx;
+    ry = pyIn - s * sy;
+    rz = pzIn - s * sz;
+    return std::sqrt(rx * rx + ry * ry + rz * rz);
+  };
+  const auto ledger = [&](double s) {
+    double sum = 0.;
+    for (const EvenetChild& kid : lights) {
+      const double p2 = kid.px * kid.px + kid.py * kid.py + kid.pz * kid.pz;
+      sum += std::sqrt(s * s * p2 + kid.mass * kid.mass);
+    }
+    double rx = 0.;
+    double ry = 0.;
+    double rz = 0.;
+    const double pr = residualMomentum(s, rx, ry, rz);
+    sum += std::sqrt(residualMass * residualMass + pr * pr);
+    return sum - totalIn;
+  };
+  double lo = 0.;
+  double hi = 1.;
+  double fLo = ledger(lo);
+  if (!(fLo < 0.)) {
+    return 0;
+  }
+  while (ledger(hi) < 0. && hi < 1e6) {
+    hi *= 2.;
+  }
+  if (!(ledger(hi) >= 0.)) {
+    return 0;
+  }
+  for (int iteration = 0; iteration < 60; ++iteration) {
+    const double mid = 0.5 * (lo + hi);
+    if (ledger(mid) < 0.) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  const double scale = 0.5 * (lo + hi);
+  double resX = 0.;
+  double resY = 0.;
+  double resZ = 0.;
+  const double resP = residualMomentum(scale, resX, resY, resZ);
 
   const Acts::Vector4 position = particle.fourPosition();
   std::size_t count = 0;
@@ -532,7 +684,7 @@ std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
   double pOutX = 0.;
   double pOutY = 0.;
   double pOutZ = 0.;
-  for (const EvenetChild& kid : kids) {
+  for (const EvenetChild& kid : lights) {
     const double px = scale * kid.px;
     const double py = scale * kid.py;
     const double pz = scale * kid.pz;
@@ -555,6 +707,25 @@ std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
     pOutZ += pz;
     ++count;
   }
+  Particle nucleus(
+      particle.particleId().makeDescendant(count),
+      static_cast<Acts::PdgParticle>(1000000000 + residualZ * 10000 + residualA * 10));
+  nucleus.setPosition4(position);
+  if (resP > 0.) {
+    nucleus.setDirection(resX / resP, resY / resP, resZ / resP);
+  } else {
+    nucleus.setDirection(0., 0., 1.);
+  }
+  nucleus.setAbsoluteMomentum(resP);
+  nucleus.setMass(residualMass);
+  nucleus.setCharge(static_cast<double>(residualZ));
+  nucleus.setProcess(GenerationProcess::eNuclearInteraction);
+  generated.push_back(nucleus);
+  energyOut += std::sqrt(residualMass * residualMass + resP * resP);
+  pOutX += resX;
+  pOutY += resY;
+  pOutZ += resZ;
+  ++count;
   if (count == 0) {
     return 0;
   }
@@ -570,9 +741,9 @@ std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
   if (deviation > 0.05) {
     ++c.energyViolations;
   }
-  const double rx = pOutX - momentum * particle.direction().x();
-  const double ry = pOutY - momentum * particle.direction().y();
-  const double rz = pOutZ - momentum * particle.direction().z();
+  const double rx = pOutX - pxIn;
+  const double ry = pOutY - pyIn;
+  const double rz = pOutZ - pzIn;
   const double residual = std::sqrt(rx * rx + ry * ry + rz * rz);
   if (residual > c.momentumResidual) {
     c.momentumResidual = residual;
