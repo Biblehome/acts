@@ -112,7 +112,14 @@ struct Counters {
   unsigned long energyViolations{0};  // cascades off by more than five percent
   unsigned long diagnosed{0};         // cascades printed in full, capped
   std::atomic<unsigned long> evenetCascades{0};   // final states from the pool
-  std::atomic<unsigned long> evenetFallbacks{0};  // cells without a pool row
+  std::atomic<unsigned long> evenetFallbacks{0};  // cells without a pool row,
+                                                  // or rows the ledger refused
+  std::atomic<unsigned long> evenetNoCell{0};     // interaction cell not in the pool
+  std::atomic<unsigned long> evenetNoTokens{0};   // pool row carries no token
+  std::atomic<unsigned long> evenetNoLights{0};   // every token is the residual
+  std::atomic<unsigned long> evenetBadResidual{0};  // residual (A, Z) off the chart
+  std::atomic<unsigned long> evenetNoMass{0};     // residual outside the Geant4 table
+  std::atomic<unsigned long> evenetNoRoot{0};     // no scale closes the ledger
 };
 
 Counters& counters() {
@@ -134,8 +141,17 @@ Counters& counters() {
           s.energyIn / 1000., s.energyOut / 1000.,
           s.energyIn > 0. ? s.energyOut / s.energyIn : 0., s.worstDeviation,
           s.energyViolations, s.momentumResidual);
-      std::printf("[ActsFatrasG4] eveNet cascades=%lu fallback=%lu\n",
-                  s.evenetCascades.load(), s.evenetFallbacks.load());
+      const unsigned long refused = s.evenetNoTokens.load() +
+                                    s.evenetNoLights.load() +
+                                    s.evenetBadResidual.load() +
+                                    s.evenetNoMass.load() + s.evenetNoRoot.load();
+      std::printf(
+          "[ActsFatrasG4] eveNet cascades=%lu fallback=%lu "
+          "(no cell=%lu ledger=%lu: tokens=%lu lights=%lu residual=%lu mass=%lu root=%lu)\n",
+          s.evenetCascades.load(), s.evenetFallbacks.load(),
+          s.evenetNoCell.load(), refused, s.evenetNoTokens.load(),
+          s.evenetNoLights.load(), s.evenetBadResidual.load(),
+          s.evenetNoMass.load(), s.evenetNoRoot.load());
       std::fflush(stdout);
     });
     return true;
@@ -568,6 +584,7 @@ std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
                                int atomicNumber) {
   std::vector<EvenetChild> kids = decodeEvenetTokens(cascade.tokens, massNumber);
   if (kids.empty()) {
+    ++counters().evenetNoTokens;
     return 0;
   }
   const double momentum = particle.absoluteMomentum();
@@ -616,11 +633,17 @@ std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
       lights.push_back(kids[i]);
     }
   }
-  if (lights.empty() || residualA < 1 || residualZ < 1 || residualZ > residualA) {
+  if (lights.empty()) {
+    ++counters().evenetNoLights;
+    return 0;
+  }
+  if (residualA < 1 || residualZ < 1 || residualZ > residualA) {
+    ++counters().evenetBadResidual;
     return 0;
   }
   const double residualMass = g4NuclearMassGeV(residualA, residualZ);
   if (!(residualMass > 0.)) {
+    ++counters().evenetNoMass;
     return 0;
   }
 
@@ -656,12 +679,14 @@ std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
   double hi = 1.;
   double fLo = ledger(lo);
   if (!(fLo < 0.)) {
+    ++counters().evenetNoRoot;
     return 0;
   }
   while (ledger(hi) < 0. && hi < 1e6) {
     hi *= 2.;
   }
   if (!(ledger(hi) >= 0.)) {
+    ++counters().evenetNoRoot;
     return 0;
   }
   for (int iteration = 0; iteration < 60; ++iteration) {
@@ -727,6 +752,7 @@ std::size_t serveEvenetCascade(const EvenetCascade& cascade, Particle& particle,
   pOutZ += resZ;
   ++count;
   if (count == 0) {
+    ++counters().evenetNoLights;
     return 0;
   }
 
@@ -826,6 +852,8 @@ bool G4HadronicInteraction::interact(const Acts::MaterialSlab& slab,
         detail::countRun(4);
         return true;
       }
+    } else {
+      ++counters().evenetNoCell;
     }
     ++counters().evenetFallbacks;
   }
